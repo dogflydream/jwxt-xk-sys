@@ -11,3 +11,6 @@ wheels/
 
 # Runtime data (accounts, login state, debug logs)
 data/
+
+# Screenshots and debug images
+*.png
