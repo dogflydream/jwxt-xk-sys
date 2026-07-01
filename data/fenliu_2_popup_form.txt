@@ -1,5 +1,5 @@
 Status: 200
-Headers: {'Server': 'rump/c', 'Date': 'Wed, 01 Jul 2026 13:15:40 GMT', 'Content-Type': 'text/html;charset=UTF-8', 'Content-Length': '4151', 'Connection': 'keep-alive', 'X-Frame-Options': 'SAMEORIGIN', 'X-XSS-Protection': '1; mode=block', 'X-Content-Type-Options': 'nosniff', 'Content-Language': 'zh-CN', 'backendIP': '219.221.11.29:80', 'Pragma': 'no-cache', 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Credentials': 'true'}
+Headers: {'Server': 'rump/c', 'Date': 'Wed, 01 Jul 2026 13:47:25 GMT', 'Content-Type': 'text/html;charset=UTF-8', 'Content-Length': '4151', 'Connection': 'keep-alive', 'X-Frame-Options': 'SAMEORIGIN', 'X-XSS-Protection': '1; mode=block', 'X-Content-Type-Options': 'nosniff', 'Content-Language': 'zh-CN', 'backendIP': '219.221.11.29:80', 'Pragma': 'no-cache', 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Credentials': 'true'}
 
 Body:
 
@@ -86,7 +86,7 @@ Body:
 	<script type="text/javascript">
 		$(".bootbox-close").click(function(){
 			$.closeModal("addModal");
-			$('#btn-xk-'+$.convertID('51D1CBE2118D775AE065000000000001')).removeAttr("disabled");
+			$('#btn-xk-'+$.convertID('53418A0A2451412AE065000000000001')).removeAttr("disabled");
 		});
 		
 		$.validator.addMethod("integer1", function(value, element, param) {
@@ -103,14 +103,14 @@ Body:
 	
 	
 		<form id="ajaxForm" name="ajaxForm" theme="simple" action="/xsxk/ZzxkYzb_xkBcZyZzxkYzb.html" method="post">
-			<input type="hidden" name="jxbzls" value="2" id="jxbzls"/>
+			<input type="hidden" name="jxbzls" value="1" id="jxbzls"/>
 			<input type="hidden" name="fxbj" value="0" id="fxbj"/>
 			<input type="hidden" name="cxbj" value="0" id="cxbj"/>
 			<input type="hidden" name="syqz" value="100" id="syqz"/>
 			<input type="hidden" name="zcongbj" value="0" id="zcongbj"/>
 			<input type="hidden" name="minQzz" value="0" id="minQzz"/>
-			<input type="hidden" id="select_jxb_00" name="select_jxb" value="51D1CBE2118D775AE065000000000001"/>
-			<input type="hidden" id="select_do_jxb_00" name="select_do_jxb" value="0c76c469ca92ccbc3ebc276c3b4e5f404d09f931182fedcf672df262b63daeecb23e431695b940695316e93b2dcf7eb0c54e6c740acbe480dfb63e184ec119121e6ebae77f84bde9673eb6dd0a8271df0ba808c86846b4f86e70372705e282ed7d2c60bd2699f0535622f72deb743d8551c67d2c800c6212cd6d6b98b0a6b563"/>
+			<input type="hidden" id="select_jxb_00" name="select_jxb" value="53418A0A2451412AE065000000000001"/>
+			<input type="hidden" id="select_do_jxb_00" name="select_do_jxb" value="17546d4c3c5697998df3d7edd88deed5cc899f18c762ec146bf93d5f5f841f37cfcb5c7122cf72e2489277c42fa596e9647069571230bf9d5033499b0d172040fc97e667935175521abc691d8f6c82a0007fc0f70f5129e85bb6b7809e1468b0acb459eedc0128b5bc49259ecfb4b7dfff39ed25c7635ffca61609c9c6e3ba6d"/>
 			<div class="panel panel-info" id="sub-panel-zzxk"></div>
 			<div class="jxb-info"></div>
 		</form>

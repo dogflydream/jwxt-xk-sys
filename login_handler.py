@@ -1003,8 +1003,9 @@ class CASLoginHandler:
             data = {
                 "rwlx": dp.get("rwlx", "1"),
                 "xklc": dp.get("xklc", "1"),
-                "xkly": dp.get("xkly", "1"),
-                "bklx_id": dp.get("bklx_id", "0"),
+                "rwlx": extra_filters.get("rwlx") or dp.get("rwlx", "1"),
+                "xkly": extra_filters.get("xkly") or dp.get("xkly", "1"),
+                "bklx_id": extra_filters.get("bklx_id") or dp.get("bklx_id", "0"),
                 "sfkkjyxdxnxq": "0",
                 "kzkcgs": "0",
                 "xqh_id": dp.get("xqh_id", "2"),
@@ -1030,7 +1031,7 @@ class CASLoginHandler:
                 "xkxnm": dp["xkxnm"], "xkxqm": dp["xkxqm"],
                 "kklxdm": kklxdm,
                 "bbhzxjxb": "0", "zxgbxkkg": "0",
-                "xkkz_id": dp.get("xkkz_id", ""),
+                "xkkz_id": extra_filters.get("xkkz_id") or dp.get("xkkz_id", ""),
                 "rlkz": extra_filters.get("rlkz", "0"),
                 "xkzgbj": extra_filters.get("xkzgbj", "0"),
                 "kspage": str(kspage),
@@ -1101,16 +1102,9 @@ class CASLoginHandler:
             result["message"] = f"搜索异常: {e}"
         return result
 
-    def expand_course(self, kch_id: str, kklxdm: str = "01") -> dict:
-        """展开课程详情 — 获取教学班信息（含 do_jxb_id 用于选课）。
-
-        参数:
-            kch_id: 课程 ID（从 search_courses 返回）
-
-        返回:
-            {success, details: [{jxb_id, do_jxb_id, jsxx, sksj, jxdd,
-                                 yxzrs, jxbrl, xf, jxms, kclbmc, kcxzmc, ...}]}
-        """
+    def expand_course(self, kch_id: str, kklxdm: str = "01",
+                       xkkz_id: str = "") -> dict:
+        """展开课程详情。kklxdm 和 xkkz_id 需与当前 tab 一致。"""
         result = {"success": False, "message": "", "details": []}
         try:
             dp = self._get_display_params()
@@ -1144,7 +1138,7 @@ class CASLoginHandler:
                 "jxbzcxskg": "0",
                 "zxgbxkkg": "0",
                 "xklc": dp.get("xklc", "1"),
-                "xkkz_id": dp.get("xkkz_id", ""),
+                "xkkz_id": xkkz_id or dp.get("xkkz_id", ""),
                 "cxbj": "0", "fxbj": "0",
             }
 
@@ -1184,6 +1178,7 @@ class CASLoginHandler:
                     "fxbj": item.get("fxbj", "0"),
                     "cxbj": item.get("cxbj", "0"),
                     "bxbj": item.get("bxbj", "0"),
+                    "fjxb_id": item.get("fjxb_id", "0"),
                 })
             result["details"] = details
             result["success"] = True
@@ -1320,6 +1315,7 @@ class CASLoginHandler:
                     "jxbrl": item.get("jxbrl", ""),
                     "yxzrs": item.get("yxzrs", ""),
                     "xqumc": item.get("xqumc", ""),
+                    "fjxb_id": item.get("fjxb_id", "0"),
                     "selected": False,
                 })
             result["success"] = True

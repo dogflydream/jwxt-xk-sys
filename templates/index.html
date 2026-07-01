@@ -132,18 +132,12 @@ hr.divider{margin:12px 0;border:none;border-top:1px solid #eee}
       </div>
       <div class="card-body">
         <!-- 搜索栏 -->
+        <!-- 课程类型 Tab -->
+        <div style="display:flex;gap:2px;margin-bottom:10px;flex-wrap:wrap" id="xkTabs"></div>
         <div class="form-row">
           <div class="form-group" style="flex:2;min-width:160px">
             <label>搜索</label>
             <input id="xkSearchText" placeholder="课程号/名称/教师" onkeydown="if(event.key==='Enter')doSearch()">
-          </div>
-          <div class="form-group" style="min-width:100px">
-            <label>课程类型</label>
-            <select id="xkKklxdm">
-              <option value="01">主修课程</option>
-              <option value="07">通识选修</option>
-              <option value="10">通识必修</option>
-            </select>
           </div>
           <div class="form-group" style="min-width:100px">
             <label>有无余量</label>
@@ -206,6 +200,33 @@ function toast(msg, type='info') {
   t.textContent = msg;
   document.body.appendChild(t);
   setTimeout(() => { t.style.opacity = '0'; t.style.transition = 'opacity .3s'; setTimeout(() => t.remove(), 300); }, 2500);
+}
+
+// ===== 课程类型 Tab 配置 =====
+const XK_TABS = [
+  {label:'主修课程', kklxdm:'01', rwlx:'1', xkly:'1', bklx_id:'0', xkkz_id:'5524BDF8F9C46B81E065000000000001'},
+  {label:'板块课(外语)', kklxdm:'06', rwlx:'3', xkly:'0', bklx_id:'37E39DB12D332BCDE065000000000001', xkkz_id:'55262125F7722095E065000000000001'},
+  {label:'板块课(体育)', kklxdm:'06', rwlx:'3', xkly:'0', bklx_id:'C4D9BEA3ED8F2CE6E055000000000001', xkkz_id:'5525E3AA50E71873E065000000000001'},
+  {label:'体育分项', kklxdm:'05', rwlx:'2', xkly:'0', bklx_id:'0', xkkz_id:'5526A891DFCF32DAE065000000000001'},
+  {label:'英语分项', kklxdm:'07', rwlx:'2', xkly:'0', bklx_id:'0', xkkz_id:'55244A04F4565B18E065000000000001'},
+];
+let _activeTabIdx = 0;
+
+function renderTabs() {
+  let h = '';
+  XK_TABS.forEach((t, i) => {
+    h += `<button class="btn btn-sm ${i===_activeTabIdx?'btn-primary':'btn-outline'}" onclick="switchTab(${i})" style="font-size:12px">${t.label}</button>`;
+  });
+  $('#xkTabs').innerHTML = h;
+}
+
+function switchTab(idx) {
+  _activeTabIdx = idx;
+  _lastSearchResult = [];
+  document.querySelectorAll('#xkTabs .btn').forEach((b,i) => {
+    b.className = 'btn btn-sm ' + (i===idx ? 'btn-primary' : 'btn-outline');
+  });
+  doSearch();
 }
 
 // ===== KCGS 课程归属选项 =====
@@ -398,6 +419,7 @@ async function openXkPanel(sid) {
   if (cached?.courses) {
     cached.courses.forEach(c => { if (c.kch) _selectedKchIds.add(c.kch); });
   }
+  renderTabs();
   $('#xkResults').innerHTML = '<div class="empty-state"><p>点击"查询"搜索可选课程</p></div>';
 }
 
@@ -411,18 +433,22 @@ function toggleKcgs(v) {
 async function doSearch() {
   if (!_activeXkSid) return;
   _searchRefreshing = true;
-  const kklxdm = $('#xkKklxdm').value;
+  const tab = XK_TABS[_activeTabIdx] || XK_TABS[0];
+  const kklxdm = tab.kklxdm;
   const yl = $('#xkYl').value;
   const jspage = parseInt($('#xkJspage').value)||1000;
   const searchText = $('#xkSearchText').value.trim();
   const kcgsList = _kcgsSelected.size>0 ? Array.from(_kcgsSelected) : null;
   const ylList = yl ? [yl] : null;
 
-  log('info',`[${_activeXkSid}] 搜索 kklxdm=${kklxdm} yl=${yl||'不限'} kcgs=${kcgsList?.join(',')||'不限'}`);
+  log('info',`[${_activeXkSid}] ${tab.label} kklxdm=${kklxdm} yl=${yl||'不限'}`);
   $('#xkResults').innerHTML = '<div style="text-align:center;padding:30px;color:#888">搜索中...</div>';
 
   const r = await api(`/api/accounts/${_activeXkSid}/search-courses`,{
-    method:'POST',body:JSON.stringify({kklxdm,kcgs_list:kcgsList,yl_list:ylList,jspage,search_text:searchText})
+    method:'POST',body:JSON.stringify({
+      kklxdm, rwlx: tab.rwlx, xkly: tab.xkly, bklx_id: tab.bklx_id, xkkz_id: tab.xkkz_id,
+      kcgs_list:kcgsList, yl_list:ylList, jspage, search_text:searchText
+    })
   });
 
   _searchRefreshing = false;
@@ -467,21 +493,23 @@ async function expandCourse(kchId, kch, label) {
   const detailEl = document.getElementById('detail-'+kchId);
   if (detailEl.innerHTML) { detailEl.innerHTML = ''; return; }
   detailEl.innerHTML = '<div style="padding:8px;color:#888">展开中...</div>';
+  const tab = XK_TABS[_activeTabIdx] || XK_TABS[0];
   const r = await api(`/api/accounts/${_activeXkSid}/expand-course`,{
-    method:'POST',body:JSON.stringify({kch_id:kchId})
+    method:'POST',body:JSON.stringify({
+      kch_id:kchId, kklxdm: tab.kklxdm, xkkz_id: tab.xkkz_id
+    })
   });
   if (!r.success||!r.details?.length) {
     detailEl.innerHTML = `<div style="padding:8px;color:#c5221f">${E(r.message||'无数据')}</div>`; return;
   }
   // 收集所有 sub-class 的 do_jxb_id（多子班时用逗号拼接）
+  // 分流判断: fjxb_id != "0" 表示有父子关系
+  const isFenliu = r.details.some(d => d.fjxb_id && d.fjxb_id !== '0');
   const allDoJxbIds = r.details.map(d => d.do_jxb_id).filter(Boolean);
-  const combinedDoJxbId = allDoJxbIds.join(',');
-  const courseInfo2 = _lastSearchResult.find(c => c.kch_id === kchId);
-  const hasMultiple = (parseInt(courseInfo2?.jxbzls) || 0) > 1 || allDoJxbIds.length > 1;
 
   let h = '';
-  if (hasMultiple) {
-    h += `<div style="font-size:11px;color:#e67e22;margin-bottom:6px">&#9888; 该课程含 ${courseInfo2?.jxbzls || allDoJxbIds.length} 个子教学班，需同时选择</div>`;
+  if (isFenliu) {
+    h += '<div style="font-size:11px;color:#e67e22;margin-bottom:6px">&#9888; 分流课程，需同时选择子班</div>';
   }
   r.details.forEach((d,i) => {
     const ts = (d.jsxx||'').split('/').pop()||d.jsxx;
@@ -492,26 +520,26 @@ async function expandCourse(kchId, kch, label) {
       <div style="color:#888;font-size:11px">${E(ts)} | ${E(d.sksj||'--')} | ${E(d.jxdd||'--')} | ${E(d.xqumc||'')}</div>
       <div style="font-size:10px;color:#aaa">班容${E(d.jxbrl||'?')}人 / 已选${E(d.yxzrs||'?')}人</div>
     </div>`;
-    if (i === r.details.length - 1) { // Only show button on last row
-      // jxb_id from details, jxbzls from PartDisplay search results
-      const jxbId = r.details[0]?.jxb_id || '';
-      const courseInfo = _lastSearchResult.find(c => c.kch_id === kchId);
-      const realJxbzls = parseInt(courseInfo?.jxbzls) || 1;
-      const hasMultiple = realJxbzls > 1 || allDoJxbIds.length > 1;
+    // Build onclick strings
+    const joinedIds = allDoJxbIds.join(',');
+    if (isFenliu && i === r.details.length - 1) {
       if (isSel) {
-        h += `<button class="btn btn-xs btn-danger" onclick="doDropFromDetail('${combinedDoJxbId}','${kchId}','${kch}','${E(label)}')">&#10005; 退选</button>`;
-      } else if (hasMultiple) {
-        const firstDoJxbId = r.details[0]?.do_jxb_id || '';
-        h += `<button class="btn btn-xs btn-success" onclick="showFenliuPopup('${kchId}','${E(kch||'')}','${E(label)}','${jxbId}','${realJxbzls}','${firstDoJxbId}')">&#128269; 选课(分流)</button>`;
+        h += `<button class="btn btn-xs btn-danger" onclick="doDropFromDetail('${joinedIds}','${kchId}','${E(kch)}','${E(label)}')">&#10005; 退选</button>`;
+      } else {
+        h += `<button class="btn btn-xs btn-success" onclick="showFenliuPopup('${kchId}','${E(kch||'')}','${E(label)}','${d.jxb_id||''}','${r.details.length}','${d.do_jxb_id||''}')">&#128269; 选课(分流)</button>`;
+      }
+    } else if (!isFenliu) {
+      if (isSel) {
+        h += `<button class="btn btn-xs btn-danger" onclick="doDropFromDetail('${d.do_jxb_id}','${kchId}','${E(kch)}','${E(label)}')">&#10005; 退选</button>`;
       } else if (hasCap) {
-        h += `<button class="btn btn-xs btn-success" onclick="doSelectFromDetail('${combinedDoJxbId}','${kchId}','${kch}','${E(label)}','${jxbId}','${realJxbzls}')">&#10004; 选课</button>`;
+        h += `<button class="btn btn-xs btn-success" onclick="doSelectFromDetail('${d.do_jxb_id}','${kchId}','${E(kch)}','${E(label)}','${d.jxb_id||''}','1')">&#10004; 选课</button>`;
       } else {
         h += `<button class="btn btn-xs btn-outline" disabled>已满</button>`;
       }
     }
-    h += `</div>`;
+    h += '</div>';
   });
-  detailEl.innerHTML = `<div class="course-detail">${h}</div>`;
+  detailEl.innerHTML = '<div class="course-detail">' + h + '</div>';
   document.getElementById('crs-'+kchId).classList.add('selected');
 }
 

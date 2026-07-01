@@ -433,6 +433,10 @@ def search_courses(student_id):
             jspage=data.get("jspage", 1000),
             kspage=data.get("kspage", 1),
             search_text=data.get("search_text", ""),
+            rwlx=data.get("rwlx"),
+            xkly=data.get("xkly"),
+            bklx_id=data.get("bklx_id"),
+            xkkz_id=data.get("xkkz_id"),
         )
         return jsonify(result)
     except Exception as e:
@@ -451,6 +455,7 @@ def expand_course(student_id):
         result = handler.expand_course(
             kch_id=data.get("kch_id", ""),
             kklxdm=data.get("kklxdm", "01"),
+            xkkz_id=data.get("xkkz_id", ""),
         )
         return jsonify(result)
     except Exception as e:
