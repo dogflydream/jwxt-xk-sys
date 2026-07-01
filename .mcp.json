@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "js-reverse": {
+      "type": "stdio",
+      "command": "node",
+      "args": [
+        "C:\\Users\\hxy\\Desktop\\code\\ai-web-reverse\\JSReverser-MCP\\build\\src\\index.js",
+        "--browserUrl",
+        "http://127.0.0.1:9222"
+      ],
+      "env": {}
+    }
+  }
+}

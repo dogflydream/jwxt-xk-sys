@@ -1,0 +1,120 @@
+Status: 200
+Headers: {'Server': 'rump/c', 'Date': 'Wed, 01 Jul 2026 13:15:40 GMT', 'Content-Type': 'text/html;charset=UTF-8', 'Content-Length': '4151', 'Connection': 'keep-alive', 'X-Frame-Options': 'SAMEORIGIN', 'X-XSS-Protection': '1; mode=block', 'X-Content-Type-Options': 'nosniff', 'Content-Language': 'zh-CN', 'backendIP': '219.221.11.29:80', 'Pragma': 'no-cache', 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Credentials': 'true'}
+
+Body:
+
+
+<!doctype html>
+<html>
+<head>
+	
+
+
+
+
+
+
+<script type="text/javascript">
+
+	var _path 		= "/jwglxt";
+	var _systemPath = "/jwglxt";
+	var _stylePath  = "/zftal-ui-v5-1.0.2";
+	var _reportPath = "https://bksbb.cqnu.edu.cn/WebReport";
+	var _localeKey 			= "zh_CN";
+
+	jQuery(function($){
+		window.sessionStorage.setItem('_path',_path)
+		$('[data-toggle*="validation"]').trigger("validation");
+		$('[data-toggle*="fixed"]').trigger("fixed");
+		$('[data-toggle*="tagTree"]').trigger("tagTree");
+		if($.fn.tooltip){
+			$('[data-toggle*="tooltip"]').tooltip({container:'body'});
+		}
+		if(window.parent !== window) {
+			// 教务作为别的页面的iframe 就多设置一个样式
+			var css = '.container {width: 100% !important;}'
+			var containerStyle = document.createElement('style')
+			containerStyle.type = 'text/css'
+			containerStyle.textContent = css
+			document.head.appendChild(containerStyle)
+		}
+	});
+
+</script>
+<style type="text/css">
+	.captcha_modal{
+		width: 380px;
+		height: 330px;
+		z-index: 9999;
+		top: 150px;
+		margin: auto;
+		position: absolute;
+		box-sizing: border-box;
+		border-radius: 2px;
+		background-color: #fff;
+		box-shadow: 0 0 10px rgba(0,0,0,.3);
+		left: 40%;
+	}
+	.ui-jqgrid-bdiv .item-list > li {position: static;}
+</style>
+<!-- 文件操作相关js -->
+<script type="text/javascript" src="/jwglxt/js/globalweb/comp/file/file.js?ver=29714106"></script>
+<!--教务系统通用业务js引用:比如学年，学期等公共的信息会放在这里-->
+<script type="text/javascript" src="/jwglxt/js/globalweb/comp/i18n/jwglxt-common_zh_CN.js?ver=29714106"></script>
+<!--业务模块的properties初始化-->
+<!--国际化js库 -->
+<script type="text/javascript" src="/jwglxt/js\globalweb\comp\i18n\N253512_zh_CN.js?ver=29714106" charset="utf-8"></script>
+
+<!--移动端审核-->
+<script type="text/javascript" src="/jwglxt/js/globalweb/comm/dynaForm/index.js?ver=29714106"></script>
+<link rel="stylesheet" type="text/css" href="/jwglxt/css/dynaForm/index.css?ver=29714106"/>
+<script type="text/javascript" src="/jwglxt/js/globalweb/comm/explan/index.js?ver=29714106"></script>
+<script type="text/javascript" src="/jwglxt/js/cascade.js?ver=29714106"></script>
+<script type="text/javascript" src="/jwglxt/js/plugins/multiSelect/pinyin-pro.js?ver=29714106"></script>
+<script type="text/javascript" src="/jwglxt/js/comp/jwglxt/common/export.js?ver=29714106"></script>
+
+
+	<style type="text/css">
+	.table tbody tr td{
+		vertical-align: middle;
+		text-align:center;
+	}
+	.active th{
+		text-align:center;
+	}
+	</style>
+	<script type="text/javascript">
+		$(".bootbox-close").click(function(){
+			$.closeModal("addModal");
+			$('#btn-xk-'+$.convertID('51D1CBE2118D775AE065000000000001')).removeAttr("disabled");
+		});
+		
+		$.validator.addMethod("integer1", function(value, element, param) {
+			if(/^-?\d+$/.test(value)){
+				return true;
+			}else{
+				return false;
+			}
+		}, $.validator.format("请输入整数！"));	
+	</script>
+</head>
+
+<body>
+	
+	
+		<form id="ajaxForm" name="ajaxForm" theme="simple" action="/xsxk/ZzxkYzb_xkBcZyZzxkYzb.html" method="post">
+			<input type="hidden" name="jxbzls" value="2" id="jxbzls"/>
+			<input type="hidden" name="fxbj" value="0" id="fxbj"/>
+			<input type="hidden" name="cxbj" value="0" id="cxbj"/>
+			<input type="hidden" name="syqz" value="100" id="syqz"/>
+			<input type="hidden" name="zcongbj" value="0" id="zcongbj"/>
+			<input type="hidden" name="minQzz" value="0" id="minQzz"/>
+			<input type="hidden" id="select_jxb_00" name="select_jxb" value="51D1CBE2118D775AE065000000000001"/>
+			<input type="hidden" id="select_do_jxb_00" name="select_do_jxb" value="0c76c469ca92ccbc3ebc276c3b4e5f404d09f931182fedcf672df262b63daeecb23e431695b940695316e93b2dcf7eb0c54e6c740acbe480dfb63e184ec119121e6ebae77f84bde9673eb6dd0a8271df0ba808c86846b4f86e70372705e282ed7d2c60bd2699f0535622f72deb743d8551c67d2c800c6212cd6d6b98b0a6b563"/>
+			<div class="panel panel-info" id="sub-panel-zzxk"></div>
+			<div class="jxb-info"></div>
+		</form>
+	
+</body>
+<script type="text/javascript" src="/jwglxt/js/comp/jwglxt/xkgl/xsxk/zzxkyzbZyZjxb.js?ver=29714106"></script>
+</html>
