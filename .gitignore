@@ -8,3 +8,6 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Runtime data (accounts, login state, debug logs)
+data/
