@@ -1,70 +1,95 @@
-# 教务系统批量登录与选课管理器
+# 教务系统选课管理器
 
-重庆师范大学教务系统协议登录 + 选课管理工具。通过 Python 协议模拟浏览器行为，支持批量账号、SSO、选课/退课。
+某教务系统协议登录 + 选课抢课管理工具。通过 Python 协议模拟浏览器行为，支持批量账号管理、手动选课/退课、自动抢课。
 
 ## 快速开始
 
 ```bash
-uv sync && uv run python main.py
-# 浏览器访问 http://127.0.0.1:5000/
+pip install -r requirements.txt
+python main.py
+# 浏览器访问 http://127.0.0.1:5000
 ```
+
+## 功能概览
+
+### 账号管理
+- **添加账号**：点击「+ 添加」输入学号密码
+- **登录**：展开卡片 →「登录」→ 输入验证码
+- **一键全流程**：自动完成 登录 → SSO → 进入选课页面
+- **刷新已选**：快速拉取已选课程列表，比全流程快得多
+
+### 手动选课
+- **切换 Tab**：主修课程 / 板块课 / 体育分项 / 英语分项
+- **筛选条件**：课程归属（多选）、有无余量
+- **搜索课程**：输入课程号/名称，点「查询」
+- **展开详情**：点「展开」看教师、时间、地点、容量
+- **选课**：普通课直接点「选课」；分流课弹窗勾选理论+实验后确定
+- **退课**：展开后点「退选」
+- **课程合并展示**：同课程多个教学班合并在一个卡片下
+
+### 自动抢课
+三种模式：
+
+| 模式 | 说明 |
+|------|------|
+| kcgs 抢课 | 选择课程归属，抢到任意一门即停止 |
+| kcgs 学分阈值 | 设置目标学分，持续选课直到新选学分达标（不关心已有学分） |
+| 自定义搜索 | 按课程号/名称/文本搜索，匹配即抢 |
+
+配置项：轮询间隔（秒）、课程类型（对应 Tab）。
+
+抢课过程中：
+- 右侧「已选」标签实时更新
+- 左侧已选课程列表同步刷新
+- 支持同一账号启动多个抢课任务并行
 
 ## 使用流程
 
 | 步骤 | 操作 |
 |------|------|
 | 添加账号 | 点击「+ 添加」输入学号密码 |
-| 登录 | 展开卡片 →「登录」→ 输入验证码 /「一键全流程」自动登录 |
-| SSO 教务 | 登录后点「SSO教务」或自动完成 |
-| 进入选课 | 点「进入选课」→ 自动弹出选课面板 |
-| 搜索课程 | 选 Tab → 筛选条件 → 点击查询 |
-| 展开详情 | 点「展开」看教师/时间/地点 |
-| 选课 | 普通课直接点「选课」；分流课弹窗勾选后确定 |
-| 退课 | 展开后点「退选」 |
+| 登录 SSO | 「一键全流程」或分步：登录 → SSO教务 → 进入选课 |
+| 搜索课程 | 选 Tab → 筛选条件 → 输入搜索词 → 查询 |
+| 手动选课 | 展开课程详情 → 点「选课」 |
+| 自动抢课 | 设置抢课模式/参数 → 点「开始」 |
 
 ## 架构
 
 ```
-app.py              Flask 路由
-login_handler.py    核心协议 (CAS/SSO/选课/退课)
-templates/index.html 前端 SPA
-data/               账号和状态持久化
+app.py                  Flask 路由
+login_handler.py        核心协议 (CAS/SSO/选课/退课/搜索)
+snatch_manager.py       抢课引擎 (多任务并行、轮询、目标检测)
+templates/index.html    前端 SPA
+data/                   账号和状态持久化
+source/                 JWXT 前端源码 (参考)
+docs/                   分流课程选课流程说明
 ```
 
 ### 核心 API 链路
 
 ```
-POST /search-courses   → PartDisplay JSON (课程列表)
-POST /expand-course    → JxbWithKch JSON (教学班)
-POST /select-course    → xkBcZyZzxkYzb (选课)
-POST /drop-course      → tuikBcZzxkYzb (退课)
-POST /fenliu-popup     → 分流弹窗子班数据
+POST /search-courses     → PartDisplay JSON       (课程搜索)
+POST /expand-course      → JxbWithKch JSON        (展开教学班)
+POST /select-course      → xkBcZyZzxkYzb          (选课/分流弹窗)
+POST /drop-course        → tuikBcZzxkYzb          (退课)
+POST /refresh-selected   → ChoosedDisplay JSON    (轻量刷新已选)
+POST /snatch/start       → 启动抢课任务
+POST /snatch/stop        → 停止抢课任务
+GET  /snatch/status      → 查询抢课状态
 ```
 
-### 跨域 SSO
+### SSO 链路
 
 ```
 CAS(csxrz) → CASTGC → jwxt SSO(sso/zllogin) → jwglxt JSESSIONID
 ```
 
-## 抢课功能方案
+## 交流与反馈
 
-### 设计
+- 项目开源，欢迎 Issue 或 PR 参与改进
+- 使用造成的后果由使用者自行承担
+- 请遵守学校相关规定，合理使用
 
-```
-配置目标课程 → 轮询余量 → 余量>0 → 自动选课 → 通知
-```
+## 免责声明
 
-### 步骤
-
-1. **`course_snatcher.py`** — 异步抢课引擎，循环查询 expand-course 检查余量，有余量立即调用 select-course
-2. **后端路由** — `/api/accounts/<id>/snatch/start|stop|status`
-3. **前端面板** — 抢课任务 Tab，显示监控课程/余量/状态，开始/停止按钮
-4. **实时推送** — WebSocket 推送余量变化和抢课结果
-
-### 注意事项
-
-- 请求间隔 ≥2 秒，避免触发限流
-- CASTGC 过期自动重登
-- 抢课成功自动停止该任务
-- 分流课程需预配置子班选择策略
+本工具仅供学习研究使用。使用者应遵守某教务系统的相关规定，因使用本工具产生的任何后果（包括但不限于选课失败、账号异常、学分问题等）均由使用者自行承担，开发者不承担任何责任。
