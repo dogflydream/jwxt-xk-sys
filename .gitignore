@@ -12,5 +12,18 @@ wheels/
 # Runtime data (accounts, login state, debug logs)
 data/
 
+# Local docs and exported source/problem notes
+/problem/
+/source/
+/docs/
+
+# Local tooling and generated config
+.playwright-mcp/
+opencode.json
+
+# Log files
+logs/*.log
+logs/*-audit.json
+
 # Screenshots and debug images
 *.png

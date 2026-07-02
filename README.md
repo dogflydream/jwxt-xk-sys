@@ -5,7 +5,7 @@
 ## 快速开始
 
 ```bash
-uv sync && uv run python app.py
+uv sync && uv run python main.py
 # 浏览器访问 http://127.0.0.1:5000/
 ```
 

@@ -22,6 +22,9 @@ CAS 统一身份认证 + 教务系统 SSO 协议登录处理器
 import re
 import base64
 import time
+import threading
+import logging
+from datetime import datetime
 import requests
 from bs4 import BeautifulSoup
 from Crypto.Cipher import DES
@@ -62,6 +65,9 @@ CAS_SERVICE = (
 
 # 教务系统的 CAS service —— 门户点击教务系统时跳转的 URL
 JWXT_CAS_SERVICE = f"{JWXT_BASE}/sso/zllogin"
+
+# 日志
+logger = logging.getLogger("jwxt")
 
 # 验证码识别器（单例）
 _OCR = None
@@ -137,6 +143,30 @@ def _build_abs_url(base: str, href: str) -> str:
 
 
 # ============================================================
+# 请求限流适配器
+# ============================================================
+
+_MIN_REQUEST_INTERVAL = 0.5  # 同一 handler 的请求间隔（秒）
+
+
+class _RateLimitAdapter(requests.adapters.HTTPAdapter):
+    """Transport adapter: 保证同一 session 请求间隔 >= _MIN_REQUEST_INTERVAL。"""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._last_time = 0.0
+        self._lock = threading.Lock()
+
+    def send(self, request, **kwargs):
+        with self._lock:
+            elapsed = time.time() - self._last_time
+            if elapsed < _MIN_REQUEST_INTERVAL:
+                time.sleep(_MIN_REQUEST_INTERVAL - elapsed)
+            self._last_time = time.time()
+        return super().send(request, **kwargs)
+
+
+# ============================================================
 # 核心登录类
 # ============================================================
 
@@ -146,6 +176,8 @@ class CASLoginHandler:
 
     def __init__(self):
         self.session = requests.Session()
+        self.session.mount("http://", _RateLimitAdapter())
+        self.session.mount("https://", _RateLimitAdapter())
         self.session.headers.update(
             {
                 "User-Agent": (
@@ -157,6 +189,15 @@ class CASLoginHandler:
                 "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
             }
         )
+
+        # 账号信息（用于自动重登）
+        self.student_id: str | None = None
+        self._password: str | None = None
+        self._relogin_count = 0
+        self._max_relogin = 2
+
+        # 线程锁 — 用于 SnatchTask 并发保护
+        self._lock = threading.RLock()
 
         # 登录过程中提取的关键数据
         self.fighter_auth_token: str | None = None  # 门户 API 鉴权 token
@@ -360,6 +401,8 @@ class CASLoginHandler:
     def login_phase2_submit(self, username: str, password: str,
                             captcha_code: str) -> dict:
         """分步登录第二步：使用 phase1 的 form_data 和用户输入的验证码完成登录。"""
+        self.student_id = username
+        self._password = password
         form_data = getattr(self, "_saved_form_data", {})
         if not form_data or not form_data.get("lt"):
             # fallback: 走完整登录流程
@@ -477,6 +520,8 @@ class CASLoginHandler:
                   "fighter_auth_token": None, "user_info": None,
                   "st_ticket": None, "cookies": {},
                   "redirect_url": "", "hops": [], "steps": []}
+        self.student_id = username
+        self._password = password
         for attempt in range(max_retries):
             try:
                 form_data = self._fetch_login_page()
@@ -556,6 +601,41 @@ class CASLoginHandler:
     # ================================================================
     # Phase 2: SSO to JWXT
     # ================================================================
+
+    def _login_and_sso(self) -> dict:
+        """内部方法：门户登录 + SSO 到教务系统的完整流程。"""
+        if not self.student_id or not self._password:
+            return {"success": False, "message": "缺少账号信息"}
+        login_result = self.login(self.student_id, self._password)
+        if not login_result["success"]:
+            return {"success": False, "message": f"自动重登失败: {login_result['message']}"}
+        return self.goto_jwxt()
+
+    def _is_jwxt_session_alive(self) -> bool:
+        """轻量检测 JWXT 会话是否存活（访问首页看是否返回登录页）。"""
+        try:
+            resp = self.session.get(JWXT_INDEX, params={"jsdm": "xs"},
+                                    allow_redirects=False, timeout=10)
+            if resp.status_code in (301, 302):
+                loc = resp.headers.get("Location", "")
+                if "login" in loc.lower() or CAS_HOST in loc:
+                    return False
+            if resp.status_code != 200:
+                return False
+            return "教学" in resp.text[:500]
+        except Exception:
+            return False
+
+    def _ensure_jwxt_session(self, max_retries: int = 2) -> bool:
+        """确保 JWXT 会话有效，失效时自动重登 + SSO。"""
+        for attempt in range(max_retries):
+            if self._is_jwxt_session_alive():
+                return True
+            result = self._login_and_sso()
+            if result["success"]:
+                return True
+        return False
+
     def goto_jwxt(self) -> dict:
         """使用已有的 CASTGC cookie 自动 SSO 登录到教务系统。
 
@@ -645,21 +725,29 @@ class CASLoginHandler:
         }
 
         try:
-            # ① 先访问教务系统首页获取选课入口参数
+            # ① 确保 JWXT 会话有效（自动重登）
+            if not self._is_jwxt_session_alive():
+                result["steps"].append({"step": "① JWXT 会话已过期，自动重登", "ok": True})
+                if not self._ensure_jwxt_session():
+                    result["message"] = "自动重登失败，请手动重新登录"
+                    result["steps"].append({"step": "自动重登失败", "ok": False})
+                    return result
+
+            # ② 先访问教务系统首页获取选课入口参数
             params = {"jsdm": "xs"}
             resp = self.session.get(JWXT_INDEX, params=params, timeout=30)
-            result["steps"].append({"step": "① 访问教务系统首页", "ok": True})
+            result["steps"].append({"step": "② 访问教务系统首页", "ok": True})
 
-            # ② 访问自主选课页面（模拟 clickMenu('N253512', '/xsxk/...')）
+            # ③ 访问自主选课页面（模拟 clickMenu('N253512', '/xsxk/...')）
             xk_params = {"gnmkdm": "N253512", "layout": "default"}
             resp = self.session.get(JWXT_XK_INDEX, params=xk_params, timeout=30)
 
             if resp.status_code != 200:
                 result["message"] = f"选课页面返回 {resp.status_code}"
-                result["steps"].append({"step": "② 访问选课页面", "ok": False})
+                result["steps"].append({"step": "③ 访问选课页面", "ok": False})
                 return result
 
-            result["steps"].append({"step": "② 进入自主选课页面", "ok": True})
+            result["steps"].append({"step": "③ 进入自主选课页面", "ok": True})
 
             # ③ 获取选课控制参数 —— 调用主页面 Display API
             display_url = f"{JWXT_PATH}/xsxk/zzxkyzb_cxZzxkYzbDisplay.html"
@@ -680,27 +768,107 @@ class CASLoginHandler:
 
         return result
 
-    def _get_xk_student_info(self) -> dict:
-        """获取学生选课信息参数"""
+    def _get_xk_student_info(self, kklxdm: str = None, use_cache: bool = True) -> dict:
+        """获取学生选课信息参数。use_cache=True 时若缓存未过期则复用。"""
+        now = time.time()
+        if use_cache:
+            cached = getattr(self, '_cached_params', None)
+            cache_ts = getattr(self, '_cached_params_ts', 0)
+            if cached and (now - cache_ts) < 5 and (not kklxdm or cached.get("kklxdm") == kklxdm):
+                return dict(cached)
+        params = {}
+
+        # ① 从 Index 页面获取基础参数 + 解析所有 tab 映射
         try:
-            url = f"{JWXT_PATH}/xsxk/zzxkyzb_cxXsXktsxx.html"
-            # 默认参数（从浏览器网络请求中提取）
+            resp = self.session.get(
+                JWXT_XK_INDEX,
+                params={"gnmkdm": "N253512", "layout": "default"},
+                timeout=30,
+            )
+            soup = BeautifulSoup(resp.text, "lxml")
+            for inp in soup.find_all("input", type="hidden"):
+                name, val = inp.get("name", ""), inp.get("value", "")
+                if val:
+                    params[name] = val
+            # JS mapping: first* → actual field name
+            mapping = {
+                "firstXkkzXh": "xkkz_xh", "firstXkkzId": "xkkz_id",
+                "firstKklxdm": "kklxdm", "firstNjdmId": "njdm_id",
+                "firstZyhId": "zyh_id",
+            }
+            for src, dst in mapping.items():
+                if params.get(src) and not params.get(dst):
+                    params[dst] = params[src]
+
+            # 从页面标题提取学期信息
+            heading = soup.find(["h5", "h4", "h3", "span", "div"],
+                                string=re.compile(r"\d{4}-\d{4}\s*学年"))
+            if heading:
+                text = heading.get_text(strip=True)
+                m = re.match(r"(\d{4})-\d{4}\s*学年\s*(\d)\s*学期", text)
+                if m:
+                    params["xkxnm"] = m.group(1)
+                    params["xkxqm"] = m.group(2)
+
+            # 解析所有 tab 的 queryCourse onclick → {kklxdm: {xkkz_id, njdm_id, zyh_id, xkkz_xh}}
+            if not hasattr(self, '_tab_params'):
+                self._tab_params = {}
+            for a in soup.select("#nav_tab a[onclick]"):
+                m = re.search(
+                    r"queryCourse\(this,'([^']*)','([^']*)','([^']*)','([^']*)','([^']*)'\)",
+                    a.get("onclick", ""))
+                if m:
+                    self._tab_params[m.group(1)] = {
+                        "kklxdm": m.group(1), "xkkz_id": m.group(2),
+                        "njdm_id": m.group(3), "zyh_id": m.group(4),
+                        "xkkz_xh": m.group(5),
+                    }
+        except Exception:
+            pass
+
+        # ② 如果指定了 kklxdm，用 tab 参数覆盖基础值
+        if kklxdm:
+            tp = (getattr(self, '_tab_params', None) or {}).get(kklxdm)
+            if tp:
+                for key in ("xkkz_id", "njdm_id", "zyh_id", "xkkz_xh"):
+                    if tp.get(key):
+                        params[key] = tp[key]
+                params["kklxdm"] = kklxdm
+                self._xkkz_id = tp.get("xkkz_id", "")
+
+        # ③ 从 Display API 获取 rwlx/xkly/xkkz_xh（不覆盖 tab 的 xkkz_id/njdm/zyh）
+        _tab_only = {"xkkz_id", "njdm_id", "zyh_id", "kklxdm"}
+        try:
+            req_kklxdm = kklxdm or params.get("kklxdm", "01")
             data = {
-                "xkxnm": "2026",
-                "xkxqm": "3",
-                "kklxdm": "01",
-                "njdm_id": "2024",
-                "zyh_id": "1604",
-                "bh_id": "197E48F7E5D9222DE065000000000001",
-                "zyfx_id": "wfx",
+                "xkkz_id": params.get("xkkz_id", ""),
+                "kklxdm": req_kklxdm,
+                "xszxzt": "1",
+                "njdm_id": params.get("njdm_id", ""),
+                "zyh_id": params.get("zyh_id", ""),
+                "kspage": "0", "jspage": "0",
             }
             resp = self.session.post(
-                url, params={"gnmkdm": "N253512"}, data=data, timeout=30
+                f"{JWXT_PATH}/xsxk/zzxkyzb_cxZzxkYzbDisplay.html",
+                params={"gnmkdm": "N253512"}, data=data, timeout=30,
             )
-            return {"xkxnm": "2026", "xkxqm": "3", "kklxdm": "01",
-                    "njdm_id": "2024", "zyh_id": "1604"}
-        except Exception:
-            return {"kklxdm": "01", "njdm_id": "2024", "zyh_id": "1604"}
+            soup = BeautifulSoup(resp.text, "lxml")
+            for inp in soup.find_all("input", type="hidden"):
+                name, val = inp.get("name", ""), inp.get("value", "")
+                if val and name not in _tab_only:
+                    params[name] = val
+            logger.info("Display(%s): rwlx=%s xkly=%s xkkz_id=%s xkkz_xh=%s",
+                         req_kklxdm, params.get("rwlx"), params.get("xkly"),
+                         (params.get("xkkz_id") or "")[:20],
+                         (params.get("xkkz_xh") or "")[:20])
+            if params.get("xkkz_id"):
+                self._xkkz_id = params["xkkz_id"]
+        except Exception as e:
+            logger.warning("_get_xk_student_info Display API 失败: %s", e)
+        # 缓存结果（30 秒内复用）
+        self._cached_params = dict(params)
+        self._cached_params_ts = time.time()
+        return params
 
     # ================================================================
     # 选课操作 API
@@ -773,83 +941,35 @@ class CASLoginHandler:
                 courses.append(course)
         return courses
 
-    def _get_display_params(self) -> dict:
-        """获取选课控制参数。合并两个来源：
+    def _get_display_params(self, kklxdm: str = None) -> dict:
+        """获取选课控制参数。指定 kklxdm 时直接传给 _get_xk_student_info，
+        确保 xkkz_id/rwlx/xkly 使用该 tab 的正确值。"""
+        effective = kklxdm or getattr(self, '_kklxdm', None)
+        params = self._get_xk_student_info(kklxdm=effective)
 
-        ① Display 子页面 → 选课控制参数 (xkkz_id, xklc, xklcmc...)
-        ② 主 Index 页面 → 安全签名 (xkkz_xh) + 学生参数
-        """
-        params = {}
-        # ① Display 子页面
-        try:
-            resp = self.session.post(
-                f"{JWXT_PATH}/xsxk/zzxkyzb_cxZzxkYzbDisplay.html",
-                params={"gnmkdm": "N253512"},
-                data={
-                    "xkkz_id": getattr(self, "_xkkz_id", None)
-                               or "5524BDF8F9C46B81E065000000000001",
-                    "kklxdm": "01", "xszxzt": "1",
-                    "njdm_id": "2024", "zyh_id": "1604",
-                    "kspage": "0", "jspage": "0",
-                },
-                timeout=30,
-            )
-            soup = BeautifulSoup(resp.text, "lxml")
-            for inp in soup.find_all("input", type="hidden"):
-                name, val = inp.get("name", ""), inp.get("value", "")
-                if val:
-                    params[name] = val
-            if "xkkz_id" in params:
-                self._xkkz_id = params["xkkz_id"]
-        except Exception:
-            pass
+        njdm_from_id = (self.student_id or "2024")[:4]
+        current_year = str(datetime.now().year)
 
-        # ② 主 Index 页面 (含 xkkz_xh 签名，firstXkkzXh 是源)
-        try:
-            resp = self.session.get(
-                JWXT_XK_INDEX,
-                params={"gnmkdm": "N253512", "layout": "default"},
-                timeout=30,
-            )
-            soup = BeautifulSoup(resp.text, "lxml")
-            for inp in soup.find_all("input", type="hidden"):
-                name, val = inp.get("name", ""), inp.get("value", "")
-                if val and name not in params:
-                    params[name] = val
-            # JS 从 first* 字段复制到实际字段:
-            #   firstXkkzXh → xkkz_xh,  firstXkkzId → xkkz_id,
-            #   firstKklxdm → kklxdm,  firstNjdmId → njdm_id,
-            #   firstZyhId → zyh_id
-            mapping = {
-                "firstXkkzXh": "xkkz_xh", "firstXkkzId": "xkkz_id",
-                "firstKklxdm": "kklxdm", "firstNjdmId": "njdm_id",
-                "firstZyhId": "zyh_id",
-            }
-            for src, dst in mapping.items():
-                if params.get(src) and not params.get(dst):
-                    params[dst] = params[src]
-        except Exception:
-            pass
-
-        # 补充学生级默认参数
-        params.setdefault("kklxdm", "01")
-        params.setdefault("njdm_id", "2024")
+        params.setdefault("kklxdm", effective or "01")
+        params.setdefault("njdm_id", njdm_from_id)
         params.setdefault("zyh_id", "1604")
-        params.setdefault("xkxnm", "2026")
-        params.setdefault("xkxqm", "3")
-        params.setdefault("jg_id", getattr(self, "_jg_id", None) or "0516")
-        params.setdefault("bh_id", "197E48F7E5D9222DE065000000000001")
-        params.setdefault("zyfx_id", "wfx")
+        params.setdefault("xkxnm", current_year)
+        params.setdefault("xkxqm", "1")
+        params.setdefault("jg_id", getattr(self, "_jg_id", None) or "")
         params.setdefault("xqh_id", "2")
         params.setdefault("xz", "4")
         params.setdefault("ccdm", "3")
-        params.setdefault("xkly", "1")
 
-        params.setdefault("rwlx", "1")
+        params.setdefault("bh_id", "197E48F7E5D9222DE065000000000001")
+        params.setdefault("zyfx_id", "wfx")
+        params.setdefault("cdrlkz", "0")
+        params.setdefault("rlzlkz", "1")
         params.setdefault("xklc", "1")
         params.setdefault("bklx_id", "0")
         params.setdefault("rlkz", "0")
         params.setdefault("xkzgbj", "0")
+        params.setdefault("rwlx", "1")
+        params.setdefault("xkly", "1")
         return params
 
     def get_selected_courses(self) -> dict:
@@ -858,52 +978,53 @@ class CASLoginHandler:
         返回: {success, courses: [{kch, kcmc, jxbmc, jsxx, xf, sksj, jxdd, ...}], total_credits}
         """
         result = {"success": False, "message": "", "courses": [], "total_credits": 0.0}
-        try:
-            dp = self._get_display_params()
-            data = {k: dp[k] for k in (
-                "jg_id", "zyh_id", "njdm_id", "bh_id", "zyfx_id",
-                "xz", "ccdm", "xqh_id", "xkxnm", "xkxqm", "xkly"
-            ) if k in dp}
+        with self._lock:
+            try:
+                dp = self._get_display_params()
+                data = {k: dp[k] for k in (
+                    "jg_id", "zyh_id", "njdm_id", "bh_id", "zyfx_id",
+                    "xz", "ccdm", "xqh_id", "xkxnm", "xkxqm", "xkly"
+                ) if k in dp}
 
-            resp = self.session.post(
-                f"{JWXT_PATH}/xsxk/zzxkyzb_cxZzxkYzbChoosedDisplay.html",
-                params={"gnmkdm": "N253512"}, data=data, timeout=30,
-            )
-            if "json" not in resp.headers.get("Content-Type", ""):
-                result["message"] = f"非 JSON 响应 (Content-Type: {resp.headers.get('Content-Type','?')})"
-                return result
+                resp = self.session.post(
+                    f"{JWXT_PATH}/xsxk/zzxkyzb_cxZzxkYzbChoosedDisplay.html",
+                    params={"gnmkdm": "N253512"}, data=data, timeout=30,
+                )
+                if "json" not in resp.headers.get("Content-Type", ""):
+                    result["message"] = f"非 JSON 响应 (Content-Type: {resp.headers.get('Content-Type','?')})"
+                    return result
 
-            raw = resp.json()
-            if not isinstance(raw, list):
-                result["message"] = f"意外响应: {type(raw).__name__}"
-                return result
+                raw = resp.json()
+                if not isinstance(raw, list):
+                    result["message"] = f"意外响应: {type(raw).__name__}"
+                    return result
 
-            courses = []
-            total_xf = 0.0
-            for item in raw:
-                xf = float(item.get("xf", 0) or 0)
-                total_xf += xf
-                courses.append({
-                    "kch": item.get("kch", ""),
-                    "kcmc": item.get("kcmc", ""),
-                    "jxbmc": item.get("jxbmc", ""),
-                    "jxb_id": item.get("jxb_id", ""),
-                    "do_jxb_id": item.get("do_jxb_id", ""),
-                    "jsxx": item.get("jsxx", ""),
-                    "xf": xf,
-                    "sksj": item.get("sksj", ""),
-                    "jxdd": item.get("jxdd", ""),
-                    "jxbrs": item.get("jxbrs", ""),
-                    "yxzrs": item.get("yxzrs", ""),
-                    "kklxmc": item.get("kklxmc", ""),
-                    "sxbj": item.get("sxbj", ""),
-                })
-            result["courses"] = courses
-            result["total_credits"] = round(total_xf, 2)
-            result["success"] = True
-            result["message"] = f"已选 {len(courses)} 门课, 共 {total_xf} 学分"
-        except Exception as e:
-            result["message"] = f"获取已选课程异常: {e}"
+                courses = []
+                total_xf = 0.0
+                for item in raw:
+                    xf = float(item.get("xf", 0) or 0)
+                    total_xf += xf
+                    courses.append({
+                        "kch": item.get("kch", ""),
+                        "kcmc": item.get("kcmc", ""),
+                        "jxbmc": item.get("jxbmc", ""),
+                        "jxb_id": item.get("jxb_id", ""),
+                        "do_jxb_id": item.get("do_jxb_id", ""),
+                        "jsxx": item.get("jsxx", ""),
+                        "xf": xf,
+                        "sksj": item.get("sksj", ""),
+                        "jxdd": item.get("jxdd", ""),
+                        "jxbrs": item.get("jxbrs", ""),
+                        "yxzrs": item.get("yxzrs", ""),
+                        "kklxmc": item.get("kklxmc", ""),
+                        "sxbj": item.get("sxbj", ""),
+                    })
+                result["courses"] = courses
+                result["total_credits"] = round(total_xf, 2)
+                result["success"] = True
+                result["message"] = f"已选 {len(courses)} 门课, 共 {total_xf} 学分"
+            except Exception as e:
+                result["message"] = f"获取已选课程异常: {e}"
         return result
 
     def get_xk_summary(self) -> dict:
@@ -995,196 +1116,213 @@ class CASLoginHandler:
              total_count, page_info}
         """
         result = {"success": False, "message": "", "courses": [],
-                  "total_count": 0}
+                   "total_count": 0}
 
-        try:
-            dp = self._get_display_params()
-
-            data = {
-                "rwlx": dp.get("rwlx", "1"),
-                "xklc": dp.get("xklc", "1"),
-                "rwlx": extra_filters.get("rwlx") or dp.get("rwlx", "1"),
-                "xkly": extra_filters.get("xkly") or dp.get("xkly", "1"),
-                "bklx_id": extra_filters.get("bklx_id") or dp.get("bklx_id", "0"),
-                "sfkkjyxdxnxq": "0",
-                "kzkcgs": "0",
-                "xqh_id": dp.get("xqh_id", "2"),
-                "jg_id": dp["jg_id"],
-                "njdm_id_1": dp["njdm_id"],
-                "zyh_id_1": dp["zyh_id"],
-                "gnjkxdnj": "0",
-                "zyh_id": dp["zyh_id"],
-                "zyfx_id": dp["zyfx_id"],
-                "njdm_id": dp["njdm_id"],
-                "bh_id": dp.get("bh_id", ""),
-                "bjgkczxbbjwcx": "0",
-                "xbm": "1", "xslbdm": "wlb", "mzm": "01",
-                "xz": dp.get("xz", "4"),
-                "ccdm": dp.get("ccdm", "3"),
-                "xsbj": "0",
-                "sfkknj": "0", "sfkkzy": "0", "kzybkxy": "0",
-                "sfznkx": "0", "zdkxms": "0", "sfkxq": "0",
-                "bhbcyxkjxb": "0", "sfkcfx": "0",
-                "kkbk": "0", "kkbkdj": "0", "bklbkcj": "0",
-                "sfkgbcx": "0", "sfrxtgkcxd": "0",
-                "tykczgxdcs": "0",
-                "xkxnm": dp["xkxnm"], "xkxqm": dp["xkxqm"],
-                "kklxdm": kklxdm,
-                "bbhzxjxb": "0", "zxgbxkkg": "0",
-                "xkkz_id": extra_filters.get("xkkz_id") or dp.get("xkkz_id", ""),
-                "rlkz": extra_filters.get("rlkz", "0"),
-                "xkzgbj": extra_filters.get("xkzgbj", "0"),
-                "kspage": str(kspage),
-                "jspage": str(jspage),
-                "jxbzb": "",
-            }
-
-            # kcgs 多选参数
-            if kcgs_list:
-                for i, v in enumerate(kcgs_list):
-                    data[f"kcgs_list[{i}]"] = str(v)
-
-            # 有无余量
-            if yl_list:
-                for i, v in enumerate(yl_list):
-                    data[f"yl_list[{i}]"] = str(v)
-
-            # 搜索文本
-            if search_text:
-                data["jxbzb"] = search_text
-
-            # xkkz_xh 安全签名（每次请求必须带，来自主页面）
-            xkkz_xh = dp.get("xkkz_xh", "")
-            if xkkz_xh:
-                data["xkkz_xh"] = xkkz_xh
-
-            resp = self.session.post(
-                f"{JWXT_PATH}/xsxk/zzxkyzb_cxZzxkYzbPartDisplay.html",
-                params={"gnmkdm": "N253512"}, data=data, timeout=30,
-            )
-
-            if "json" not in resp.headers.get("Content-Type", ""):
-                result["message"] = "非 JSON 响应"
+        with self._lock:
+            if not self._ensure_jwxt_session():
+                result["message"] = "教务系统会话已失效，自动修复失败"
                 return result
 
-            body = resp.json()
-            if body.get("flag") != "1":
-                result["message"] = f"响应 flag={body.get('flag')}"
-                return result
+            try:
+                dp = self._get_display_params(kklxdm=kklxdm)
 
-            courses = []
-            for item in body.get("tmpList", []):
-                courses.append({
-                    "kch_id": item.get("kch_id", ""),
-                    "kch": item.get("kch", ""),
-                    "kcmc": item.get("kcmc", ""),
-                    "jxb_id": item.get("jxb_id", ""),
-                    "jxbmc": item.get("jxbmc", ""),
-                    "xf": item.get("xf", ""),
-                    "jxbxf": item.get("jxbxf", ""),
-                    "jxbzls": item.get("jxbzls", "1"),
-                    "yxzrs": item.get("yxzrs", ""),
-                    "rwzxs": item.get("rwzxs", ""),
-                    "kklxdm": item.get("kklxdm", kklxdm),
-                    "kzmc": item.get("kzmc", ""),
-                    "kcrow": item.get("kcrow", ""),
-                    "cxbj": item.get("cxbj", "0"),
-                    "fxbj": item.get("fxbj", "0"),
-                    "xxkbj": item.get("xxkbj", "0"),
-                    "zcongbj": item.get("zcongbj", "0"),
-                    "sftj": item.get("sftj", ""),
-                })
-            result["courses"] = courses
-            result["total_count"] = len(courses)
-            result["success"] = True
-            result["message"] = f"找到 {len(courses)} 门课程"
-        except Exception as e:
-            result["message"] = f"搜索异常: {e}"
+                data = {
+                    "rwlx": dp.get("rwlx") or extra_filters.get("rwlx") or "1",
+                    "xkly": dp.get("xkly") or extra_filters.get("xkly") or "1",
+                    "xklc": dp.get("xklc", "1"),
+                    "bklx_id": extra_filters.get("bklx_id") or dp.get("bklx_id", "0"),
+                    "sfkkjyxdxnxq": "0",
+                    "kzkcgs": "0",
+                    "xqh_id": dp.get("xqh_id", "2"),
+                    "jg_id": dp["jg_id"],
+                    "njdm_id_1": dp["njdm_id"],
+                    "zyh_id_1": dp["zyh_id"],
+                    "gnjkxdnj": "0",
+                    "zyh_id": dp["zyh_id"],
+                    "zyfx_id": dp["zyfx_id"],
+                    "njdm_id": dp["njdm_id"],
+                    "bh_id": dp.get("bh_id", ""),
+                    "bjgkczxbbjwcx": "0",
+                    "xbm": "1", "xslbdm": "wlb", "mzm": "01",
+                    "xz": dp.get("xz", "4"),
+                    "ccdm": dp.get("ccdm", "3"),
+                    "xsbj": "0",
+                    "sfkknj": "0", "sfkkzy": "0", "kzybkxy": "0",
+                    "sfznkx": "0", "zdkxms": "0", "sfkxq": "0",
+                    "bhbcyxkjxb": "0", "sfkcfx": "0",
+                    "kkbk": "0", "kkbkdj": "0", "bklbkcj": "0",
+                    "sfkgbcx": "0", "sfrxtgkcxd": "0",
+                    "tykczgxdcs": "0",
+                    "xkxnm": dp["xkxnm"], "xkxqm": dp["xkxqm"],
+                    "kklxdm": kklxdm,
+                    "bbhzxjxb": "0", "zxgbxkkg": "0",
+                    "xkkz_id": dp.get("xkkz_id") or extra_filters.get("xkkz_id") or "",
+                    "rlkz": extra_filters.get("rlkz", "0"),
+                    "xkzgbj": extra_filters.get("xkzgbj", "0"),
+                    "kspage": str(kspage),
+                    "jspage": str(jspage),
+                    "jxbzb": "",
+                }
+
+                # kcgs 多选参数
+                if kcgs_list:
+                    for i, v in enumerate(kcgs_list):
+                        data[f"kcgs_list[{i}]"] = str(v)
+
+                # 有无余量
+                if yl_list:
+                    for i, v in enumerate(yl_list):
+                        data[f"yl_list[{i}]"] = str(v)
+
+                # 搜索文本（浏览器用 filter_list[0]，不是 jxbzb）
+                if search_text:
+                    data["filter_list[0]"] = search_text
+
+                # xkkz_xh 安全签名（每次请求必须带，来自主页面）
+                xkkz_xh = dp.get("xkkz_xh", "")
+                if xkkz_xh:
+                    data["xkkz_xh"] = xkkz_xh
+
+                resp = self.session.post(
+                    f"{JWXT_PATH}/xsxk/zzxkyzb_cxZzxkYzbPartDisplay.html",
+                    params={"gnmkdm": "N253512"}, data=data, timeout=30,
+                )
+
+                logger.info("PartDisplay: kklxdm=%s rwlx=%s xkly=%s xkkz_id=%s xkkz_xh=%s search=%s",
+                             data.get("kklxdm"), data.get("rwlx"), data.get("xkly"),
+                             (data.get("xkkz_id") or "")[:20],
+                             (data.get("xkkz_xh") or "")[:20],
+                             data.get("filter_list[0]", ""))
+
+                if "json" not in resp.headers.get("Content-Type", ""):
+                    result["message"] = "非 JSON 响应"
+                    return result
+
+                body = resp.json()
+                if body.get("flag") != "1":
+                    result["message"] = f"响应 flag={body.get('flag')}"
+                    return result
+
+                courses = []
+                for item in body.get("tmpList", []):
+                    courses.append({
+                        "kch_id": item.get("kch_id", ""),
+                        "kch": item.get("kch", ""),
+                        "kcmc": item.get("kcmc", ""),
+                        "jxb_id": item.get("jxb_id", ""),
+                        "jxbmc": item.get("jxbmc", ""),
+                        "xf": item.get("xf", ""),
+                        "jxbxf": item.get("jxbxf", ""),
+                        "jxbzls": item.get("jxbzls", "1"),
+                        "yxzrs": item.get("yxzrs", ""),
+                        "rwzxs": item.get("rwzxs", ""),
+                        "kklxdm": item.get("kklxdm", kklxdm),
+                        "kzmc": item.get("kzmc", ""),
+                        "kcrow": item.get("kcrow", ""),
+                        "cxbj": item.get("cxbj", "0"),
+                        "fxbj": item.get("fxbj", "0"),
+                        "xxkbj": item.get("xxkbj", "0"),
+                        "zcongbj": item.get("zcongbj", "0"),
+                        "sftj": item.get("sftj", ""),
+                    })
+                result["courses"] = courses
+                result["total_count"] = len(courses)
+                result["success"] = True
+                result["message"] = f"找到 {len(courses)} 门课程"
+            except Exception as e:
+                result["message"] = f"搜索异常: {e}"
         return result
 
     def expand_course(self, kch_id: str, kklxdm: str = "01",
                        xkkz_id: str = "") -> dict:
         """展开课程详情。kklxdm 和 xkkz_id 需与当前 tab 一致。"""
         result = {"success": False, "message": "", "details": []}
-        try:
-            dp = self._get_display_params()
-            data = {
-                "rwlx": dp.get("rwlx", "1"),
-                "xkly": dp.get("xkly", "1"),
-                "bklx_id": dp.get("bklx_id", "0"),
-                "sfkkjyxdxnxq": "0", "kzkcgs": "0",
-                "xqh_id": dp.get("xqh_id", "2"),
-                "jg_id": dp["jg_id"],
-                "zyh_id": dp["zyh_id"],
-                "zyfx_id": dp["zyfx_id"],
-                "txbsfrl": "0",
-                "njdm_id": dp["njdm_id"],
-                "bh_id": dp.get("bh_id", ""),
-                "xbm": "1", "xslbdm": "wlb", "mzm": "01",
-                "xz": dp.get("xz", "4"), "ccdm": dp.get("ccdm", "3"),
-                "xsbj": "0",
-                "sfkknj": "0", "gnjkxdnj": "0",
-                "sfkkzy": "0", "kzybkxy": "0",
-                "sfznkx": "0", "zdkxms": "0", "sfkxq": "0",
-                "bhbcyxkjxb": "0", "sfkcfx": "0",
-                "bbhzxjxb": "0",
-                "kkbk": "0", "kkbkdj": "0", "bklbkcj": "0",
-                "xkxnm": dp["xkxnm"], "xkxqm": dp["xkxqm"],
-                "xkxskcgskg": "0",
-                "rlkz": "0", "cdrlkz": "0",
-                "cxcykclxxskg": "0", "rlzlkz": "1",
-                "kklxdm": kklxdm,
-                "kch_id": kch_id,
-                "jxbzcxskg": "0",
-                "zxgbxkkg": "0",
-                "xklc": dp.get("xklc", "1"),
-                "xkkz_id": xkkz_id or dp.get("xkkz_id", ""),
-                "cxbj": "0", "fxbj": "0",
-            }
-
-            resp = self.session.post(
-                f"{JWXT_PATH}/xsxk/zzxkyzbjk_cxJxbWithKchZzxkYzb.html",
-                params={"gnmkdm": "N253512"}, data=data, timeout=30,
-            )
-
-            if "json" not in resp.headers.get("Content-Type", ""):
-                result["message"] = "非 JSON 响应"
+        with self._lock:
+            if not self._ensure_jwxt_session():
+                result["message"] = "教务系统会话已失效，自动修复失败"
                 return result
+            try:
+                dp = self._get_display_params(kklxdm=kklxdm)
+                data = {
+                    "rwlx": dp.get("rwlx", "1"),
+                    "xkly": dp.get("xkly", "1"),
+                    "bklx_id": dp.get("bklx_id", "0"),
+                    "sfkkjyxdxnxq": "0", "kzkcgs": "0",
+                    "xqh_id": dp.get("xqh_id", "2"),
+                    "jg_id": dp["jg_id"],
+                    "zyh_id": dp["zyh_id"],
+                    "zyfx_id": dp["zyfx_id"],
+                    "txbsfrl": "0",
+                    "njdm_id": dp["njdm_id"],
+                    "bh_id": dp.get("bh_id", ""),
+                    "xbm": "1", "xslbdm": "wlb", "mzm": "01",
+                    "xz": dp.get("xz", "4"), "ccdm": dp.get("ccdm", "3"),
+                    "xsbj": "0",
+                    "sfkknj": "0", "gnjkxdnj": "0",
+                    "sfkkzy": "0", "kzybkxy": "0",
+                    "sfznkx": "0", "zdkxms": "0", "sfkxq": "0",
+                    "bhbcyxkjxb": "0", "sfkcfx": "0",
+                    "bbhzxjxb": "0",
+                    "kkbk": "0", "kkbkdj": "0", "bklbkcj": "0",
+                    "xkxnm": dp["xkxnm"], "xkxqm": dp["xkxqm"],
+                    "xkxskcgskg": "0",
+                    "rlkz": "0", "cdrlkz": "0",
+                    "cxcykclxxskg": "0", "rlzlkz": "1",
+                    "kklxdm": kklxdm,
+                    "kch_id": kch_id,
+                    "jxbzcxskg": "0",
+                    "zxgbxkkg": "0",
+                    "xklc": dp.get("xklc", "1"),
+                    "xkkz_id": xkkz_id or dp.get("xkkz_id", ""),
+                    "cxbj": "0", "fxbj": "0",
+                }
 
-            raw = resp.json()
-            if not isinstance(raw, list):
-                result["message"] = f"意外响应: {type(raw).__name__}"
-                return result
+                resp = self.session.post(
+                    f"{JWXT_PATH}/xsxk/zzxkyzbjk_cxJxbWithKchZzxkYzb.html",
+                    params={"gnmkdm": "N253512"}, data=data, timeout=30,
+                )
 
-            details = []
-            for item in raw:
-                details.append({
-                    "jxb_id": item.get("jxb_id", ""),
-                    "do_jxb_id": item.get("do_jxb_id", ""),
-                    "jsxx": item.get("jsxx", ""),
-                    "sksj": item.get("sksj", ""),
-                    "jxdd": item.get("jxdd", ""),
-                    "yxzrs": item.get("yxzrs", ""),
-                    "jxbrl": item.get("jxbrl", ""),
-                    "dsfrl": item.get("dsfrl", "0"),
-                    "xf": item.get("xf", ""),
-                    "jxms": item.get("jxms", ""),
-                    "kclbmc": item.get("kclbmc", ""),
-                    "kcxzmc": item.get("kcxzmc", ""),
-                    "kkxymc": item.get("kkxymc", ""),
-                    "xqumc": item.get("xqumc", ""),
-                    "yqmc": item.get("yqmc", ""),
-                    "sjsfsj": item.get("sjsfsj", "0"),
-                    "fxbj": item.get("fxbj", "0"),
-                    "cxbj": item.get("cxbj", "0"),
-                    "bxbj": item.get("bxbj", "0"),
-                    "fjxb_id": item.get("fjxb_id", "0"),
-                })
-            result["details"] = details
-            result["success"] = True
-            result["message"] = f"课程展开: {len(details)} 个教学班"
-        except Exception as e:
-            result["message"] = f"展开课程异常: {e}"
+                if "json" not in resp.headers.get("Content-Type", ""):
+                    result["message"] = "非 JSON 响应"
+                    return result
+
+                raw = resp.json()
+                if not isinstance(raw, list):
+                    logger.warning("expand非列表: kch_id=%s kklxdm=%s xkkz_id=%s rwlx=%s raw=%s",
+                                   kch_id, kklxdm, data.get("xkkz_id", ""),
+                                   data.get("rwlx", ""), str(raw)[:200])
+                    result["message"] = f"意外响应: {type(raw).__name__}"
+                    return result
+
+                details = []
+                for item in raw:
+                    details.append({
+                        "jxb_id": item.get("jxb_id", ""),
+                        "do_jxb_id": item.get("do_jxb_id", ""),
+                        "jsxx": item.get("jsxx", ""),
+                        "sksj": item.get("sksj", ""),
+                        "jxdd": item.get("jxdd", ""),
+                        "yxzrs": item.get("yxzrs", ""),
+                        "jxbrl": item.get("jxbrl", ""),
+                        "dsfrl": item.get("dsfrl", "0"),
+                        "xf": item.get("xf", ""),
+                        "jxms": item.get("jxms", ""),
+                        "kclbmc": item.get("kclbmc", ""),
+                        "kcxzmc": item.get("kcxzmc", ""),
+                        "kkxymc": item.get("kkxymc", ""),
+                        "xqumc": item.get("xqumc", ""),
+                        "yqmc": item.get("yqmc", ""),
+                        "sjsfsj": item.get("sjsfsj", "0"),
+                        "fxbj": item.get("fxbj", "0"),
+                        "cxbj": item.get("cxbj", "0"),
+                        "bxbj": item.get("bxbj", "0"),
+                        "fjxb_id": item.get("fjxb_id", "0"),
+                    })
+                result["details"] = details
+                result["success"] = True
+                result["message"] = f"课程展开: {len(details)} 个教学班"
+            except Exception as e:
+                result["message"] = f"展开课程异常: {e}"
         return result
 
     def select_course(self, do_jxb_id: str, kch_id: str,
@@ -1198,129 +1336,136 @@ class CASLoginHandler:
           ② POST ZzxkYzb_xkBcZyZzxkYzb.html → 提交选课
         """
         result = {"success": False, "message": "", "flag": ""}
-        try:
-            dp = self._get_display_params()
+        with self._lock:
+            if not self._ensure_jwxt_session():
+                result["message"] = "教务系统会话已失效，自动修复失败"
+                return result
+            try:
+                dp = self._get_display_params()
 
-            # 多子班分流课程
-            if int(jxbzls) > 1:
-                # 如果前端已拼接好 do_jxb_id（含逗号），直接提交
-                if "," in do_jxb_id:
-                    return self._submit_select(kch_id, kcmc, do_jxb_id,
-                                                dp, sxbj="1", qz="0")
-                return self._select_course_fenliu(jxb_id, do_jxb_id,
-                                                   kch_id, kcmc, jxbzls)
+                # 多子班分流课程
+                if int(jxbzls) > 1:
+                    # 如果前端已拼接好 do_jxb_id（含逗号），直接提交
+                    if "," in do_jxb_id:
+                        return self._submit_select(kch_id, kcmc, do_jxb_id,
+                                                    dp, sxbj="1", qz="0")
+                    return self._select_course_fenliu(jxb_id, do_jxb_id,
+                                                       kch_id, kcmc, jxbzls)
 
-            # 普通课程 → 直接选课
-            return self._submit_select(kch_id, kcmc, do_jxb_id, dp, sxbj="0", qz=str(qz))
-        except Exception as e:
-            result["message"] = f"选课异常: {e}"
-        return result
+                # 普通课程 → 直接选课
+                return self._submit_select(kch_id, kcmc, do_jxb_id, dp, sxbj="0", qz=str(qz))
+            except Exception as e:
+                result["message"] = f"选课异常: {e}"
+            return result
 
     def get_fenliu_sub_classes(self, kch_id: str, jxb_id: str,
                                  do_jxb_id: str, jxbzls: str) -> dict:
         """Get sub-class options for fenliu popup."""
         import os, json as jmod
-        result = {"success": False, "message": "", "sub_classes": [],
-                  "_debug": {}}
-        debug_dir = os.path.join(os.path.dirname(__file__), "data")
-        os.makedirs(debug_dir, exist_ok=True)
-
-        def _save_debug(name, resp):
-            path = os.path.join(debug_dir, f"fenliu_{name}.txt")
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(f"Status: {resp.status_code}\n")
-                f.write(f"Headers: {dict(resp.headers)}\n\n")
-                f.write(f"Body:\n{resp.text[:5000]}")
-            result["_debug"][name] = {
-                "status": resp.status_code,
-                "ct": resp.headers.get("Content-Type", ""),
-                "len": len(resp.text),
-                "saved": path,
-            }
-
-        try:
-            dp = self._get_display_params()
-
-            # ① TitleMsg pre-check (bj=7)
-            tm_data = {
-                "jxb_ids": do_jxb_id, "xkxnm": dp["xkxnm"],
-                "xkxqm": dp["xkxqm"], "bj": "7",
-                "kch_id": kch_id, "njdm_id": dp["njdm_id"],
-                "zyh_id": dp["zyh_id"], "kklxdm": dp.get("kklxdm", "01"),
-            }
-            tm_resp = self.session.post(
-                f"{JWXT_PATH}/xsxk/zzxkyzb_cxXkTitleMsg.html",
-                params={"gnmkdm": "N253512"}, data=tm_data, timeout=30,
-            )
-            _save_debug("1_title_msg", tm_resp)
-
-            # ② Popup form
-            popup_data = {
-                "jxb_id": jxb_id, "do_jxb_id": do_jxb_id,
-                "jxbzls": jxbzls, "rwlx": dp.get("rwlx", "1"),
-                "zcongbj": "0", "syqz": "100",
-                "rlkz": dp.get("rlkz", "0"), "fxbj": "0",
-                "cxbj": "0", "rlzlkz": dp.get("rlzlkz", "1"),
-                "cdrlkz": dp.get("cdrlkz", "0"),
-            }
-            popup_resp = self.session.post(
-                f"{JWXT_PATH}/xsxk/zzxkyzb_xkZyZzxkYzbZjxb.html",
-                params={"gnmkdm": "N253512",
-                        "time": str(int(time.time() * 1000))},
-                data=popup_data, timeout=30,
-            )
-            _save_debug("2_popup_form", popup_resp)
-
-            # ③ Display sub-classes JSON (jxb_id = do_jxb_id 长hash!)
-            display_data = {
-                "xkxnm": dp["xkxnm"], "xkxqm": dp["xkxqm"],
-                "xkly": dp.get("xkly", "1"), "jxb_id": do_jxb_id,
-                "jxbzls": jxbzls, "cdrlkz": dp.get("cdrlkz", "0"),
-                "rlkz": dp.get("rlkz", "0"),
-                "rlzlkz": dp.get("rlzlkz", "1"),
-                "rwlx": dp.get("rwlx", "1"), "syqz": "100",
-                "zyfx_id": dp.get("zyfx_id", "wfx"),
-                "bh_id": dp.get("bh_id", ""), "zyh_id": dp["zyh_id"],
-                "txbsfrl": "0", "njdm_id": dp["njdm_id"],
-                "sfkknj": "0", "gnjkxdnj": "0", "sfkkzy": "0",
-                "sfznkx": "0", "kklxdm": dp.get("kklxdm", "01"),
-                "bklx_id": dp.get("bklx_id", "0"),
-                "xklc": dp.get("xklc", "1"),
-                "kkbk": "0", "kkbkdj": "0", "bklbkcj": "0",
-                "bhbcyxkjxb": "0", "fxbj": "0", "cxbj": "0",
-                "kzybkxy": "0", "zcongbj": "0",
-            }
-            disp_resp = self.session.post(
-                f"{JWXT_PATH}/xsxk/zzxkyzb_xkZyDisplayZzxkYzbZjxb.html",
-                params={"gnmkdm": "N253512"}, data=display_data, timeout=30,
-            )
-            _save_debug("3_display_json", disp_resp)
-
-            if "json" not in disp_resp.headers.get("Content-Type", ""):
-                result["message"] = f"display API not JSON (CT={disp_resp.headers.get('Content-Type','?')})"
+        result = {"success": False, "message": "", "sub_classes": []}
+        with self._lock:
+            if not self._ensure_jwxt_session():
+                result["message"] = "教务系统会话已失效，自动修复失败"
                 return result
-            sub_list = disp_resp.json()
-            if not isinstance(sub_list, list) or not sub_list:
-                result["message"] = "no sub-class data"
-                return result
-            for item in sub_list:
-                result["sub_classes"].append({
-                    "do_jxb_id": item.get("do_jxb_id", ""),
-                    "jxb_id": item.get("jxb_id", ""),
-                    "jxbmc": item.get("jxbmc", ""),
-                    "xsmc": item.get("xsmc", ""),
-                    "jsxx": item.get("jsxx", ""),
-                    "sksj": item.get("sksj", ""),
-                    "jxdd": item.get("jxdd", ""),
-                    "jxbrl": item.get("jxbrl", ""),
-                    "yxzrs": item.get("yxzrs", ""),
-                    "xqumc": item.get("xqumc", ""),
-                    "fjxb_id": item.get("fjxb_id", "0"),
-                    "selected": False,
-                })
-            result["success"] = True
-        except Exception as e:
-            result["message"] = str(e)
+
+            debug_enabled = os.environ.get("JWXT_DEBUG", "").lower() in ("1", "true", "yes")
+            debug_dir = os.path.join(os.path.dirname(__file__), "data") if debug_enabled else None
+
+            def _save_debug(name, resp):
+                if not debug_enabled:
+                    return
+                os.makedirs(debug_dir, exist_ok=True)
+                path = os.path.join(debug_dir, f"fenliu_{name}.txt")
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(f"Status: {resp.status_code}\n")
+                    f.write(f"Headers: {dict(resp.headers)}\n\n")
+                    f.write(f"Body:\n{resp.text[:5000]}")
+                logger.debug("fenliu debug %s saved to %s", name, path)
+
+            try:
+                dp = self._get_display_params()
+
+                # ① TitleMsg pre-check (bj=7)
+                tm_data = {
+                    "jxb_ids": do_jxb_id, "xkxnm": dp["xkxnm"],
+                    "xkxqm": dp["xkxqm"], "bj": "7",
+                    "kch_id": kch_id, "njdm_id": dp["njdm_id"],
+                    "zyh_id": dp["zyh_id"], "kklxdm": dp.get("kklxdm", "01"),
+                }
+                tm_resp = self.session.post(
+                    f"{JWXT_PATH}/xsxk/zzxkyzb_cxXkTitleMsg.html",
+                    params={"gnmkdm": "N253512"}, data=tm_data, timeout=30,
+                )
+                _save_debug("1_title_msg", tm_resp)
+
+                # ② Popup form
+                popup_data = {
+                    "jxb_id": jxb_id, "do_jxb_id": do_jxb_id,
+                    "jxbzls": jxbzls, "rwlx": dp.get("rwlx", "1"),
+                    "zcongbj": "0", "syqz": "100",
+                    "rlkz": dp.get("rlkz", "0"), "fxbj": "0",
+                    "cxbj": "0", "rlzlkz": dp.get("rlzlkz", "1"),
+                    "cdrlkz": dp.get("cdrlkz", "0"),
+                }
+                popup_resp = self.session.post(
+                    f"{JWXT_PATH}/xsxk/zzxkyzb_xkZyZzxkYzbZjxb.html",
+                    params={"gnmkdm": "N253512",
+                            "time": str(int(time.time() * 1000))},
+                    data=popup_data, timeout=30,
+                )
+                _save_debug("2_popup_form", popup_resp)
+
+                # ③ Display sub-classes JSON (jxb_id = 弹窗用长 hash = do_jxb_id)
+                display_data = {
+                    "xkxnm": dp["xkxnm"], "xkxqm": dp["xkxqm"],
+                    "xkly": dp.get("xkly", "1"), "jxb_id": do_jxb_id,
+                    "jxbzls": jxbzls, "cdrlkz": dp.get("cdrlkz", "0"),
+                    "rlkz": dp.get("rlkz", "0"),
+                    "rlzlkz": dp.get("rlzlkz", "1"),
+                    "rwlx": dp.get("rwlx", "1"), "syqz": "100",
+                    "zyfx_id": dp.get("zyfx_id", "wfx"),
+                    "bh_id": dp.get("bh_id", ""), "zyh_id": dp["zyh_id"],
+                    "txbsfrl": "0", "njdm_id": dp["njdm_id"],
+                    "sfkknj": "0", "gnjkxdnj": "0", "sfkkzy": "0",
+                    "sfznkx": "0", "kklxdm": dp.get("kklxdm", "01"),
+                    "bklx_id": dp.get("bklx_id", "0"),
+                    "xklc": dp.get("xklc", "1"),
+                    "kkbk": "0", "kkbkdj": "0", "bklbkcj": "0",
+                    "bhbcyxkjxb": "0", "fxbj": "0", "cxbj": "0",
+                    "kzybkxy": "0", "zcongbj": "0",
+                }
+                disp_resp = self.session.post(
+                    f"{JWXT_PATH}/xsxk/zzxkyzb_xkZyDisplayZzxkYzbZjxb.html",
+                    params={"gnmkdm": "N253512"}, data=display_data, timeout=30,
+                )
+                _save_debug("3_display_json", disp_resp)
+
+                if "json" not in disp_resp.headers.get("Content-Type", ""):
+                    result["message"] = f"display API not JSON (CT={disp_resp.headers.get('Content-Type','?')})"
+                    return result
+                sub_list = disp_resp.json()
+                if not isinstance(sub_list, list) or not sub_list:
+                    result["message"] = "no sub-class data"
+                    return result
+                for item in sub_list:
+                    result["sub_classes"].append({
+                        "do_jxb_id": item.get("do_jxb_id", ""),
+                        "jxb_id": item.get("jxb_id", ""),
+                        "jxbmc": item.get("jxbmc", ""),
+                        "xsmc": item.get("xsmc", ""),
+                        "jsxx": item.get("jsxx", ""),
+                        "sksj": item.get("sksj", ""),
+                        "jxdd": item.get("jxdd", ""),
+                        "jxbrl": item.get("jxbrl", ""),
+                        "jxbrs": item.get("jxbrs", ""),
+                        "yxzrs": item.get("yxzrs", ""),
+                        "xqumc": item.get("xqumc", ""),
+                        "fjxb_id": item.get("fjxb_id", "0"),
+                        "selected": False,
+                    })
+                result["success"] = True
+            except Exception as e:
+                result["message"] = str(e)
         return result
 
     def _submit_select(self, kch_id: str, kcmc: str, jxb_ids: str,
@@ -1364,12 +1509,12 @@ class CASLoginHandler:
 
     def _select_course_fenliu(self, jxb_id: str, do_jxb_id: str,
                                kch_id: str, kcmc: str, jxbzls: str) -> dict:
-        """多子班分流选课。"""
+        """多子班分流选课（后备方案，新流程走 _try_fenliu_seq 的组合提交）。"""
         result = {"success": False, "message": "", "flag": ""}
         try:
             dp = self._get_display_params()
 
-            # ① 先调 popup API 初始化 session 状态
+            # ① 调 popup API 初始化 session 状态
             popup_data = {
                 "jxb_id": jxb_id, "do_jxb_id": do_jxb_id,
                 "jxbzls": jxbzls, "rwlx": dp.get("rwlx", "1"),
@@ -1384,14 +1529,13 @@ class CASLoginHandler:
                 data=popup_data, timeout=30,
             )
 
-            # ② 从 popup HTML 提取 select_jxb 和 select_do_jxb
+            # ② 从 popup HTML 提取 select_do_jxb（理论班）
             popup_html = self.session.post(
                 f"{JWXT_PATH}/xsxk/zzxkyzb_xkZyZzxkYzbZjxb.html",
                 params={"gnmkdm": "N253512", "time": str(int(time.time()*1000))},
                 data=popup_data, timeout=30,
             )
             soup = BeautifulSoup(popup_html.text, "lxml")
-
             select_do_jxbs = []
             for inp in soup.find_all("input", attrs={"name": "select_do_jxb"}):
                 v = inp.get("value", "")
@@ -1401,7 +1545,7 @@ class CASLoginHandler:
                 result["message"] = "未找到子班 do_jxb_id"
                 return result
 
-            # ③ 用标准选课 API 提交（jxb_ids=所有 do_jxb_id 逗号拼接, sxbj=1, qz=0）
+            # ③ 用标准选课 API 提交（jxb_ids=逗号拼接, sxbj=1, qz=0）
             combined = ",".join(select_do_jxbs)
             final_data = {
                 "kcmc": kcmc, "kch_id": kch_id,
@@ -1443,39 +1587,44 @@ class CASLoginHandler:
         kch_id:    hex course ID (PartDisplay format)
         """
         result = {"success": False, "message": "", "flag": ""}
-        try:
-            dp = self._get_display_params()
+        with self._lock:
+            if not self._ensure_jwxt_session():
+                result["message"] = "教务系统会话已失效，自动修复失败"
+                return result
+            try:
+                dp = self._get_display_params()
 
-            data = {
-                "kch_id": kch_id,
-                "jxb_ids": do_jxb_id,
-                "xkxnm": dp["xkxnm"],
-                "xkxqm": dp["xkxqm"],
-                "txbsfrl": dp.get("txbsfrl", "0"),
-            }
+                data = {
+                    "kch_id": kch_id,
+                    "jxb_ids": do_jxb_id,
+                    "xkxnm": dp["xkxnm"],
+                    "xkxqm": dp["xkxqm"],
+                    "txbsfrl": dp.get("txbsfrl", "0"),
+                }
 
-            resp = self.session.post(
-                f"{JWXT_PATH}/xsxk/zzxkyzb_tuikBcZzxkYzb.html",
-                params={"gnmkdm": "N253512"}, data=data, timeout=30,
-            )
+                resp = self.session.post(
+                    f"{JWXT_PATH}/xsxk/zzxkyzb_tuikBcZzxkYzb.html",
+                    params={"gnmkdm": "N253512"}, data=data, timeout=30,
+                )
 
-            # 响应是 JSON-encoded 字符串: "1", "2", "3" 或错误消息
-            body = resp.json() if resp.text.strip().startswith('"') else resp.text.strip()
-            if body == "1":
-                result["success"] = True
-                result["message"] = "退课成功"
-                result["flag"] = "1"
-            elif body == "2":
-                result["message"] = "退课失败：服务器繁忙"
-            elif body == "3":
-                result["message"] = "退课失败：未知异常"
-            elif isinstance(body, dict):
-                result["message"] = body.get("msg", f"退课失败: {body}")
-            else:
-                result["message"] = f"退课失败: {str(body)[:100]}"
-        except Exception as e:
-            result["message"] = f"退课异常: {e}"
+                # 响应是 JSON-encoded 字符串: "1", "2", "3" 或错误消息
+                body = resp.json() if resp.text.strip().startswith('"') else resp.text.strip()
+                if body == "1":
+                    result["success"] = True
+                    result["message"] = "退课成功"
+                    result["flag"] = "1"
+                elif body == "2":
+                    result["message"] = "退课失败：服务器繁忙"
+                elif body == "3":
+                    result["message"] = "退课失败：未知异常"
+                elif isinstance(body, dict):
+                    result["message"] = body.get("msg", f"退课失败: {body}")
+                else:
+                    result["message"] = f"退课失败: {str(body)[:100]}"
+            except Exception as e:
+                result["message"] = f"退课异常: {e}"
         return result
 
     def close(self):
-        self.session.close()
+        with self._lock:
+            self.session.close()

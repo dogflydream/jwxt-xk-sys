@@ -7,6 +7,8 @@ import os
 import base64
 from flask import Flask, render_template, request, jsonify, Response
 from login_handler import CASLoginHandler
+from snatch_manager import SnatchManager, SnatchConfig, SnatchTarget
+from Crypto.Cipher import AES
 
 app = Flask(__name__)
 app.config["SECRET_KEY"] = "jwxt-qk-xt-secret-key-2024"
@@ -14,6 +16,54 @@ app.config["SECRET_KEY"] = "jwxt-qk-xt-secret-key-2024"
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 ACCOUNTS_FILE = os.path.join(DATA_DIR, "accounts.json")
 LOGIN_STATE_FILE = os.path.join(DATA_DIR, "login_state.json")
+ENC_KEY_FILE = os.path.join(DATA_DIR, ".enc_key")
+
+# ── 密码加密 ──────────────────────────────────────────────
+
+def _get_encryption_key() -> bytes:
+    """获取/生成 32 字节 AES 密钥。密钥存储在 data/.enc_key（gitignored）。"""
+    ensure_data_dir()
+    if os.path.exists(ENC_KEY_FILE):
+        key = open(ENC_KEY_FILE, "rb").read()
+        if len(key) == 32:
+            return key
+    key = os.urandom(32)
+    with open(ENC_KEY_FILE, "wb") as f:
+        f.write(key)
+    return key
+
+def _encrypt_password(plain: str, key: bytes) -> str:
+    """AES-GCM 加密密码，返回 base64(nonce + ciphertext + tag)。"""
+    nonce = os.urandom(12)
+    cipher = AES.new(key, AES.MODE_GCM, nonce=nonce)
+    ct, tag = cipher.encrypt_and_digest(plain.encode("utf-8"))
+    return base64.b64encode(nonce + ct + tag).decode("utf-8")
+
+def _decrypt_password(encrypted: str, key: bytes) -> str:
+    """解密 AES-GCM 加密的密码。"""
+    raw = base64.b64decode(encrypted)
+    nonce, ct, tag = raw[:12], raw[12:-16], raw[-16:]
+    cipher = AES.new(key, AES.MODE_GCM, nonce=nonce)
+    return cipher.decrypt_and_verify(ct, tag).decode("utf-8")
+
+def _encrypt_accounts(accounts: list, key: bytes) -> list:
+    """加密 accounts 中所有密码字段（只加密明文密码）。"""
+    for acc in accounts:
+        pwd = acc.get("password", "")
+        if pwd and not pwd.startswith("$enc$"):
+            acc["password"] = "$enc$" + _encrypt_password(pwd, key)
+    return accounts
+
+def _decrypt_accounts(accounts: list, key: bytes):
+    """解密 accounts 中所有密码字段。"""
+    for acc in accounts:
+        pwd = acc.get("password", "")
+        if pwd and pwd.startswith("$enc$"):
+            try:
+                acc["password"] = _decrypt_password(pwd[5:], key)
+            except Exception:
+                acc["password"] = ""
+    return accounts
 
 # 活跃的 handler 实例（按学号索引），保持会话状态
 _active_handlers: dict[str, CASLoginHandler] = {}
@@ -29,15 +79,20 @@ def load_accounts() -> list:
         return []
     try:
         with open(ACCOUNTS_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
+            accounts = json.load(f)
+        _decrypt_accounts(accounts, _get_encryption_key())
+        return accounts
     except (json.JSONDecodeError, FileNotFoundError):
         return []
 
 
 def save_accounts(accounts: list):
     ensure_data_dir()
+    key = _get_encryption_key()
+    _encrypt_accounts(accounts, key)
     with open(ACCOUNTS_FILE, "w", encoding="utf-8") as f:
         json.dump(accounts, f, ensure_ascii=False, indent=2)
+    _decrypt_accounts(accounts, key)  # 恢复内存中的明文
 
 
 def load_login_state() -> dict:
@@ -287,7 +342,6 @@ def goto_xk(student_id):
     try:
         xk_result = handler.goto_course_selection()
         dp = handler._get_display_params()
-        # 仅查已选课程，不查选课列表
         sel = handler.get_selected_courses()
 
         login_state = load_login_state()
@@ -316,6 +370,37 @@ def goto_xk(student_id):
             "selected_count": len(sel.get("courses", [])),
             "courses": sel.get("courses", []),
             "xk_params": dp,
+        })
+    except Exception as e:
+        return jsonify({"success": False, "message": f"异常: {e}"})
+
+
+@app.route("/api/accounts/<student_id>/refresh-selected", methods=["POST"])
+def refresh_selected(student_id):
+    """轻量刷新已选课程 — 仅调 ChoosedDisplay API，不重新加载页面"""
+    handler = _active_handlers.get(student_id)
+    if not handler:
+        return jsonify({"success": False, "message": "请先登录并 SSO"}), 400
+
+    try:
+        sel = handler.get_selected_courses()
+        if sel["success"]:
+            login_state = load_login_state()
+            st = login_state.get(student_id, {})
+            st["xk_summary"] = {
+                "selected_credits": str(sel.get("total_credits", "")),
+                "selected_count": len(sel.get("courses", [])),
+                "courses": sel.get("courses", []),
+            }
+            login_state[student_id] = st
+            save_login_state(login_state)
+
+        return jsonify({
+            "success": sel["success"],
+            "message": sel.get("message", ""),
+            "selected_credits": str(sel.get("total_credits", "")),
+            "selected_count": len(sel.get("courses", [])),
+            "courses": sel.get("courses", []),
         })
     except Exception as e:
         return jsonify({"success": False, "message": f"异常: {e}"})
@@ -523,14 +608,99 @@ def fenliu_popup(student_id):
 
 
 # ================================================================
+# 抢课 API
+# ================================================================
+
+_snatch_manager = SnatchManager()
+
+
+def _handler_or_404(student_id) -> tuple[CASLoginHandler | None, any]:
+    handler = _active_handlers.get(student_id)
+    if not handler:
+        return None, (jsonify({"success": False, "message": "请先登录并SSO"}), 400)
+    return handler, None
+
+
+@app.route("/api/accounts/<student_id>/snatch/start", methods=["POST"])
+def snatch_start(student_id):
+    """启动抢课任务"""
+    handler, err = _handler_or_404(student_id)
+    if err:
+        return err
+
+    data = request.get_json() or {}
+
+    # 解析 target
+    t = data.get("target", {})
+    target = SnatchTarget(
+        mode=int(t.get("mode", 1)),
+        kcgs=t.get("kcgs", ""),
+        min_credits=float(t.get("min_credits", 0)),
+        kch=t.get("kch", ""),
+        kcmc=t.get("kcmc", ""),
+        search_text=t.get("search_text", ""),
+    )
+
+    config = SnatchConfig(
+        target=target,
+        interval=float(data.get("interval", 3.0)),
+        max_duration=int(data.get("max_duration", 0)),
+        rwlx=data.get("rwlx", "1"),
+        xkly=data.get("xkly", "1"),
+        kklxdm=data.get("kklxdm", "01"),
+        bklx_id=data.get("bklx_id", "0"),
+    )
+
+    ok, msg = _snatch_manager.start_task(student_id, handler, config)
+    if ok:
+        return jsonify({"success": True, "task_id": msg})
+    return jsonify({"success": False, "message": msg}), 400
+
+
+@app.route("/api/accounts/<student_id>/snatch/stop", methods=["POST"])
+def snatch_stop(student_id):
+    """停止抢课任务（可传 task_id 停止指定任务，否则停止该学生全部）"""
+    data = request.get_json(silent=True) or {}
+    task_id = data.get("task_id", "")
+    if task_id:
+        ok = _snatch_manager.stop_task(task_id)
+    else:
+        count = _snatch_manager.stop_all(student_id)
+        ok = count > 0
+    return jsonify({"success": ok, "message": "已停止" if ok else "没有正在运行的任务"})
+
+
+@app.route("/api/accounts/<student_id>/snatch/status", methods=["GET"])
+def snatch_status(student_id):
+    """获取抢课任务状态"""
+    statuses = _snatch_manager.get_status(student_id=student_id)
+    if not statuses:
+        return jsonify({"state": "NONE", "message": "没有抢课任务"})
+    return jsonify(statuses)
+
+
+@app.route("/api/snatch/summary", methods=["GET"])
+def snatch_summary():
+    """获取所有抢课任务摘要"""
+    return jsonify(_snatch_manager.get_summary())
+
+
+# ================================================================
 # 启动
 # ================================================================
 
 def main():
+    import logging
+    logging.basicConfig(
+        level=logging.DEBUG if os.environ.get("JWXT_DEBUG") else logging.INFO,
+        format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
+        datefmt="%H:%M:%S",
+    )
     ensure_data_dir()
+    debug_mode = os.environ.get("JWXT_DEBUG", "").lower() in ("1", "true", "yes")
     print("教务系统批量登录管理器")
-    print("访问地址: http://127.0.0.1:5000")
-    app.run(host="127.0.0.1", port=5000, debug=True)
+    print(f"访问地址: http://127.0.0.1:5000  (debug={debug_mode})")
+    app.run(host="127.0.0.1", port=5000, debug=debug_mode)
 
 
 if __name__ == "__main__":
